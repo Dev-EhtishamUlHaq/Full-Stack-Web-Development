@@ -1,0 +1,22 @@
+FROM node:24-bookworm-slim
+WORKDIR /app
+ENV NODE_ENV=production HOST=0.0.0.0 PORT=3012
+
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev
+COPY server.js ./
+COPY common ./common
+COPY config ./config
+COPY controllers ./controllers
+COPY filters ./filters
+COPY guards ./guards
+COPY interceptors ./interceptors
+COPY middleware ./middleware
+COPY models ./models
+COPY pipes ./pipes
+COPY services ./services
+COPY frontend/products.json frontend/totals.mjs ./frontend/
+
+USER node
+EXPOSE 3012
+CMD ["node", "server.js"]

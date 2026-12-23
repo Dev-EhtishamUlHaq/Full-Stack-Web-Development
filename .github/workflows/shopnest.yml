@@ -1,0 +1,188 @@
+name: ShopNest CI/CD
+
+on:
+  pull_request:
+    paths:
+      - 'Lab - 13/**'
+      - '.github/workflows/shopnest.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'Lab - 13/**'
+      - '.github/workflows/shopnest.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: shopnest-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+    working-directory: 'Lab - 13'
+
+jobs:
+  verify:
+    name: Test API and build React
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_DB: shopnest
+          POSTGRES_USER: shopnest
+          POSTGRES_PASSWORD: integration-test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U shopnest -d shopnest"
+          --health-interval 5s --health-timeout 3s --health-retries 12
+    env:
+      PGHOST: 127.0.0.1
+      PGUSER: shopnest
+      PGPASSWORD: integration-test
+      PGDATABASE: shopnest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: 'Lab - 13/package-lock.json'
+      - run: npm ci
+      - run: npm test
+      - run: npm run build
+      - name: Verify Compose on pull requests and non-main branches
+        if: github.event_name == 'pull_request' || github.ref != 'refs/heads/main'
+        env:
+          POSTGRES_PASSWORD: docker-test
+        run: |
+          docker compose -f compose.yaml -f compose.build.yaml up --build --wait --wait-timeout 100
+          node deploy/smoke.mjs
+      - name: Compose logs
+        if: failure()
+        env:
+          POSTGRES_PASSWORD: docker-test
+        run: docker compose logs --tail 100
+
+  publish:
+    name: Publish Docker images to GHCR
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      api: ${{ steps.images.outputs.api }}
+      web: ${{ steps.images.outputs.web }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Build and publish
+        id: images
+        env:
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          namespace="ghcr.io/${GITHUB_REPOSITORY,,}"
+          printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          for service in api web; do
+            image="$namespace/shopnest-$service:$GITHUB_SHA"
+            docker build --file "Dockerfile.$service" --tag "$image" \
+              --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+              --label "org.opencontainers.image.revision=$GITHUB_SHA" .
+            docker push "$image"
+            digest=$(docker image inspect --format '{{index .RepoDigests 0}}' "$image")
+            printf '%s=%s\n' "$service" "$digest" >> "$GITHUB_OUTPUT"
+          done
+
+  staging:
+    name: Deploy and verify published images
+    needs: publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: staging
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+      - name: Deploy, order a product, and verify persistence
+        env:
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          API_IMAGE: ${{ needs.publish.outputs.api }}
+          WEB_IMAGE: ${{ needs.publish.outputs.web }}
+        run: |
+          printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          printf 'POSTGRES_PASSWORD=%s\n' "$(openssl rand -hex 24)" > .env
+          printf 'API_IMAGE=%s\nWEB_IMAGE=%s\n' "$API_IMAGE" "$WEB_IMAGE" > deploy/images.env
+          cp compose.yaml deploy/
+          {
+            printf 'Commit: %s\nAPI: %s\nWeb: %s\n' "$GITHUB_SHA" "$API_IMAGE" "$WEB_IMAGE"
+            bash deploy/release.sh "$PWD"
+            order_id=$(node deploy/smoke.mjs)
+            docker compose up -d --force-recreate --wait --wait-timeout 100 db
+            docker compose up -d --wait --wait-timeout 100
+            saved_order=$(docker compose exec -T db psql -U shopnest -d shopnest -At \
+              -c "SELECT id FROM lab12.orders WHERE id = $order_id AND jsonb_array_length(data->'items') > 0")
+            test "$saved_order" = "$order_id"
+            printf 'Order SN-%s remained in PostgreSQL after PostgreSQL container replacement.\n' "$order_id"
+            docker compose ps
+          } 2>&1 | tee staging-evidence.txt
+      - name: Show container logs on failure
+        if: failure()
+        run: test ! -f .env || docker compose logs --tail 100
+      - name: Save staging evidence
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: shopnest-staging-evidence
+          path: 'Lab - 13/staging-evidence.txt'
+
+  production:
+    name: Promote verified images to Docker host
+    if: vars.SHOPNEST_PRODUCTION_ENABLED == 'true'
+    needs: [publish, staging]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment:
+      name: production
+      url: ${{ vars.SHOPNEST_PRODUCTION_URL }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Deploy over SSH with health checks and rollback
+        env:
+          API_IMAGE: ${{ needs.publish.outputs.api }}
+          WEB_IMAGE: ${{ needs.publish.outputs.web }}
+          SSH_HOST: ${{ vars.SHOPNEST_SSH_HOST }}
+          SSH_USER: ${{ vars.SHOPNEST_SSH_USER }}
+          SSH_KEY: ${{ secrets.SHOPNEST_SSH_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.SHOPNEST_SSH_KNOWN_HOSTS }}
+        run: |
+          umask 077
+          : "${SSH_HOST:?}" "${SSH_USER:?}" "${SSH_KEY:?}" "${SSH_KNOWN_HOSTS:?}"
+          printf '%s\n' "$SSH_KEY" > "$RUNNER_TEMP/shopnest-key"
+          printf '%s\n' "$SSH_KNOWN_HOSTS" > "$RUNNER_TEMP/shopnest-known-hosts"
+          trap 'rm -f "$RUNNER_TEMP/shopnest-key" "$RUNNER_TEMP/shopnest-known-hosts"' EXIT
+          printf 'API_IMAGE=%s\nWEB_IMAGE=%s\n' "$API_IMAGE" "$WEB_IMAGE" > deploy/images.env
+          cp compose.yaml deploy/
+          tar -C deploy -czf - compose.yaml images.env release.sh |
+            ssh -i "$RUNNER_TEMP/shopnest-key" -o BatchMode=yes -o IdentitiesOnly=yes \
+              -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$RUNNER_TEMP/shopnest-known-hosts" \
+              -l "$SSH_USER" -- "$SSH_HOST" \
+              'set -eu; dir=$(mktemp -d); trap "rm -rf \"$dir\"" EXIT; tar -xzf - -C "$dir"; bash "$dir/release.sh" "$HOME/shopnest"'

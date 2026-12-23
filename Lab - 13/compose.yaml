@@ -1,0 +1,52 @@
+name: shopnest
+
+services:
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: shopnest
+      POSTGRES_USER: shopnest
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U shopnest -d shopnest"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  api:
+    image: ${API_IMAGE:-shopnest-api:local}
+    restart: unless-stopped
+    environment:
+      PGHOST: db
+      PGUSER: shopnest
+      PGDATABASE: shopnest
+      PGPASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      READ_ONLY_CATALOG: "true"
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3012/api/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 5s
+      timeout: 4s
+      retries: 12
+
+  web:
+    image: ${WEB_IMAGE:-shopnest-web:local}
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${STORE_PORT:-8080}:80"
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/api/health"]
+      interval: 5s
+      timeout: 4s
+      retries: 12
+
+volumes:
+  postgres-data:
